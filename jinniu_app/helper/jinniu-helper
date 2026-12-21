@@ -1,0 +1,1472 @@
+#!/usr/bin/python3
+"""Jinniu VPN root helper.
+
+Public commands (invoked as root through sudo -n, JSON on stdin/stdout):
+  jinniu-helper start    stdin: {"config": "...", "username": "...", "password": "...",
+                                 "dns": ["8.8.8.8", "4.4.4.4"], "log_level": 4}
+  jinniu-helper stop
+  jinniu-helper status
+Internal command:
+  jinniu-helper _watchdog <token> <pid> <starttime>
+
+Every public command prints exactly one compact JSON object on stdout.
+Only Python's standard library is used.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import traceback
+
+# ---------------------------------------------------------------------------
+# Paths and constants
+# ---------------------------------------------------------------------------
+
+RUN_DIR = "/run/jinniu-vpn"
+LOCK_PATH = "/run/jinniu-vpn.lock"
+CANCEL_PATH = "/run/jinniu-vpn.cancel"
+CONFIG_PATH = RUN_DIR + "/current.ovpn"
+CREDS_PATH = RUN_DIR + "/creds.txt"
+LOG_PATH = RUN_DIR + "/openvpn.log"
+PID_PATH = RUN_DIR + "/openvpn.pid"
+LAUNCH_ERR_PATH = RUN_DIR + "/launch.err"
+BACKUP_PATH = RUN_DIR + "/resolv.conf.bak"
+STATE_PATH = RUN_DIR + "/state.json"
+RESOLV_PATH = "/etc/resolv.conf"
+
+DEFAULT_DNS = ["8.8.8.8", "4.4.4.4"]
+CONNECT_TIMEOUT = 25.0
+POLL_INTERVAL = 0.15
+WATCHDOG_INTERVAL = 0.25
+LOCK_TIMEOUT_START = 35.0
+LOCK_TIMEOUT_STOP = 18.0
+WATCHDOG_LOCK_TIMEOUT = 30.0
+LOG_TAIL_LIMIT = 1500
+STATUS_TAIL_LIMIT = 1200
+MAX_CONFIG_BYTES = 128 * 1024
+MAX_STDIN_BYTES = 512 * 1024
+MAX_FIELD_LEN = 4096
+MAX_RESOLV_BYTES = 256 * 1024
+
+INLINE_TAGS = {
+    "ca", "cert", "key", "dh", "extra-certs", "tls-auth", "tls-crypt",
+    "tls-crypt-v2", "secret", "crl-verify", "peer-fingerprint", "pkcs12",
+    "http-proxy-user-pass", "auth-user-pass",
+}
+
+BANNED_DIRECTIVES = {
+    # script hooks / command execution
+    "up", "down", "route-up", "route-pre-down", "ipchange",
+    "client-connect", "client-disconnect", "learn-address",
+    "auth-user-pass-verify", "tls-verify", "tls-export-cert",
+    # helper binary, logging redirection, daemonising, path control
+    "iproute", "plugin", "script-security", "daemon", "log", "log-append",
+    "syslog", "writepid", "cd", "chroot", "tmp-dir", "status", "echo",
+    "config", "machine-readable-output", "askpass",
+    # environment injection
+    "setenv", "setenv-safe",
+    # external code / key providers
+    "providers", "engine", "pkcs11-providers", "pkcs11-id-management",
+    "management",
+    # key generation / persistent device manipulation
+    "genkey", "mktun", "rmtun",
+}
+BANNED_PREFIXES = ("management-",)
+
+_STOP_FLAG = False
+_WD_PROCS = []
+
+
+# ---------------------------------------------------------------------------
+# Errors and small helpers
+# ---------------------------------------------------------------------------
+
+class RequestError(Exception):
+    """Bad client request (validation error)."""
+
+
+class StartFailure(Exception):
+    """A start attempt failed; message is safe to return to the app."""
+
+    def __init__(self, message, tail=None):
+        super().__init__(message)
+        self.message = message
+        self.tail = tail
+
+
+def _errstr(exc):
+    if isinstance(exc, OSError):
+        return exc.strerror or str(exc)
+    return str(exc)
+
+
+def emit(obj):
+    """Write one compact JSON line to stdout (never raises)."""
+    try:
+        data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+        sys.stdout.buffer.write(data.encode("utf-8"))
+        sys.stdout.buffer.flush()
+    except Exception:
+        try:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+
+def _read_text(path, max_bytes=512 * 1024):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(max_bytes)
+        return data.decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _read_file(path, max_bytes=MAX_RESOLV_BYTES):
+    with open(path, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise OSError(errno.EFBIG, "文件过大")
+    return data
+
+
+def write_secure(path, data, mode=0o600):
+    """Create/truncate a root-owned file without following symlinks."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(errno.EIO, "写入失败")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# /proc helpers
+# ---------------------------------------------------------------------------
+
+def read_proc_stat(pid):
+    """Return {'state': str, 'starttime': int} for pid, or None."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as fh:
+            raw = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    rp = raw.rfind(")")
+    if rp < 0:
+        return None
+    rest = raw[rp + 2:].split()
+    if len(rest) < 20:
+        return None
+    try:
+        return {"state": rest[0], "starttime": int(rest[19])}
+    except (ValueError, IndexError):
+        return None
+
+
+def proc_alive(pid, starttime=None):
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    info = read_proc_stat(pid)
+    if info is None or info["state"] == "Z":
+        return False
+    if starttime is not None and info["starttime"] != starttime:
+        return False
+    return True
+
+
+def proc_cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def proc_comm(pid):
+    try:
+        with open("/proc/%d/comm" % pid, "rb") as fh:
+            return fh.read(64).decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+
+
+def find_running_openvpn_pids():
+    """Find openvpn processes running /run/jinniu-vpn/current.ovpn."""
+    result = []
+    me = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return result
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == me or pid <= 1:
+            continue
+        if not proc_alive(pid):
+            continue
+        cmd = proc_cmdline(pid)
+        if not cmd:
+            continue
+        base = os.path.basename(cmd[0])
+        comm = proc_comm(pid)
+        if base not in ("openvpn", "jinniu-vpn") and comm not in ("openvpn", "jinniu-vpn"):
+            continue
+        if any(CONFIG_PATH in arg for arg in cmd[1:]):
+            result.append(pid)
+    return sorted(result)
+
+
+def find_watchdog_pids():
+    """Find our helper _watchdog processes (never includes ourselves)."""
+    result = []
+    me = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return result
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == me or pid <= 1:
+            continue
+        if not proc_alive(pid):
+            continue
+        cmd = proc_cmdline(pid)
+        if not cmd or "_watchdog" not in cmd:
+            continue
+        if not any(os.path.basename(arg) == "jinniu-helper" for arg in cmd):
+            continue
+        result.append(pid)
+    return sorted(result)
+
+
+def _kill_pids(pids, sig):
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _wait_gone(pids, timeout):
+    deadline = time.monotonic() + timeout
+    current = list(pids)
+    while current and time.monotonic() < deadline:
+        current = [pid for pid in current if proc_alive(pid)]
+        if current:
+            time.sleep(0.05)
+    return current
+
+
+def stop_watchdogs():
+    pids = set(find_watchdog_pids())
+    state = read_state()
+    if state:
+        wp = state.get("watchdog_pid")
+        if isinstance(wp, int) and wp > 1 and wp != os.getpid() and proc_alive(wp):
+            if "_watchdog" in proc_cmdline(wp):
+                pids.add(wp)
+    pids.discard(os.getpid())
+    if not pids:
+        return
+    _kill_pids(pids, signal.SIGTERM)
+    survivors = _wait_gone(pids, 1.5)
+    if survivors:
+        _kill_pids(survivors, signal.SIGKILL)
+        _wait_gone(survivors, 1.0)
+
+
+def read_pidfile():
+    try:
+        with open(PID_PATH, "rb") as fh:
+            raw = fh.read(64)
+        text = raw.decode("ascii", "ignore").strip()
+        pid = int(text)
+        return pid if pid > 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# State / lock / DNS
+# ---------------------------------------------------------------------------
+
+def read_state():
+    try:
+        with open(STATE_PATH, "rb") as fh:
+            data = fh.read(256 * 1024)
+        obj = json.loads(data.decode("utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def write_state(state):
+    data = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    tmp = STATE_PATH + ".tmp"
+    try:
+        write_secure(tmp, data, 0o600)
+        os.replace(tmp, STATE_PATH)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_resolv():
+    return _read_file(RESOLV_PATH)
+
+
+def write_resolv(data):
+    """Write content through /etc/resolv.conf without replacing the symlink."""
+    st = os.stat(RESOLV_PATH)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "/etc/resolv.conf 不是普通文件")
+    with open(RESOLV_PATH, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def write_dns(dns_list):
+    content = "".join("nameserver %s\n" % ip for ip in dns_list).encode("ascii")
+    try:
+        write_resolv(content)
+        if read_resolv() != content:
+            raise OSError(errno.EIO, "写入后校验不一致")
+    except OSError as exc:
+        raise StartFailure("写入 DNS 配置失败：" + _errstr(exc))
+
+
+def restore_dns():
+    """Restore /etc/resolv.conf from backup. Returns error string or None."""
+    if not os.path.lexists(BACKUP_PATH):
+        state = read_state()
+        if state and state.get("dns_written"):
+            return "DNS 备份文件丢失，无法恢复 /etc/resolv.conf"
+        return None
+    try:
+        backup = _read_file(BACKUP_PATH)
+    except OSError as exc:
+        return "读取 DNS 备份失败：" + _errstr(exc)
+    last_error = ""
+    for _ in range(3):
+        try:
+            write_resolv(backup)
+            if read_resolv() == backup:
+                return None
+            last_error = "恢复后内容校验不一致"
+        except OSError as exc:
+            last_error = _errstr(exc)
+        time.sleep(0.2)
+    return "恢复 /etc/resolv.conf 失败：" + last_error
+
+
+def ipv6_default_routes():
+    return _run_ip(["-6", "route", "show", "default"])
+
+
+def block_ipv6():
+    """Add a low-metric blackhole IPv6 default route.
+
+    OpenVPN only redirects IPv4. With a dual-stack network, IPv6 traffic (e.g.
+    Chrome/curl trying AAAA records first) would leak outside the tunnel and be
+    reset by the upstream network, surfacing as ERR_CONNECTION_RESET on sites
+    like chatgpt.com. A blackhole default makes IPv6 fail fast so clients fall
+    back to IPv4 through the tunnel. Returns (owned, error); owned is True only
+    when this helper actually added the route.
+    """
+    current = ipv6_default_routes()
+    if "blackhole" in current:
+        return False, None
+    if not current.strip():
+        # No IPv6 default route: nothing can leak, nothing to block.
+        return False, None
+    _rc, _out, err = _run_ip_result(["-6", "route", "add", "blackhole", "default", "metric", "1"])
+    if "blackhole" in ipv6_default_routes():
+        return True, None
+    return False, "添加 IPv6 拦截路由失败：" + (err or "未知错误")
+
+
+def restore_ipv6():
+    """Remove the blackhole route this helper added. Returns error or None."""
+    state = read_state()
+    if not state or not state.get("ipv6_blocked"):
+        return None
+    if "blackhole" not in ipv6_default_routes():
+        return None
+    last_error = ""
+    for _ in range(3):
+        _rc, _out, err = _run_ip_result(["-6", "route", "del", "blackhole", "default", "metric", "1"])
+        if "blackhole" not in ipv6_default_routes():
+            return None
+        last_error = err or last_error
+        time.sleep(0.15)
+    return "移除 IPv6 拦截路由失败：" + (last_error or "未知错误")
+
+
+class FileLock:
+    def __init__(self, path=LOCK_PATH):
+        self.path = path
+        self.fd = None
+
+    def acquire(self, timeout=0.0):
+        if self.fd is None:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.fchmod(self.fd, 0o600)
+            except OSError:
+                pass
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.05)
+
+    def release(self):
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    def close(self):
+        self.release()
+
+
+def _unlink_cancel():
+    try:
+        os.unlink(CANCEL_PATH)
+    except OSError:
+        pass
+
+
+def _write_cancel():
+    try:
+        write_secure(CANCEL_PATH, b"cancel\n", 0o600)
+    except OSError:
+        pass
+
+
+def _cancelled():
+    return _STOP_FLAG or os.path.exists(CANCEL_PATH)
+
+
+# ---------------------------------------------------------------------------
+# Run directory cleanup / openvpn process control
+# ---------------------------------------------------------------------------
+
+def remove_run_dir():
+    if not os.path.lexists(RUN_DIR):
+        return None
+    try:
+        st = os.lstat(RUN_DIR)
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            shutil.rmtree(RUN_DIR)
+        else:
+            os.unlink(RUN_DIR)
+    except OSError as exc:
+        return "无法清理运行目录：" + _errstr(exc)
+    if os.path.lexists(RUN_DIR):
+        return "运行目录清理不完整"
+    return None
+
+
+def ensure_fresh_run_dir():
+    if os.path.lexists(RUN_DIR):
+        err = remove_run_dir()
+        if err:
+            raise StartFailure(err)
+    try:
+        os.mkdir(RUN_DIR, 0o700)
+        os.chmod(RUN_DIR, 0o700)
+    except OSError as exc:
+        raise StartFailure("无法创建运行目录：" + _errstr(exc))
+    try:
+        st = os.lstat(RUN_DIR)
+    except OSError as exc:
+        raise StartFailure("无法检查运行目录：" + _errstr(exc))
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != 0:
+        raise StartFailure("运行目录权限异常")
+
+
+def stop_openvpn():
+    """Stop managed openvpn processes. Raises HelperError-like StartFailure on failure."""
+    pids = set(find_running_openvpn_pids())
+    state = read_state()
+    if state:
+        sp = state.get("pid")
+        if isinstance(sp, int) and sp > 1 and proc_alive(sp, state.get("pid_starttime")):
+            pids.add(sp)
+    pp = read_pidfile()
+    if pp and proc_alive(pp):
+        cmd = proc_cmdline(pp)
+        if any(CONFIG_PATH in arg for arg in cmd) or (cmd and os.path.basename(cmd[0]) == "openvpn"):
+            pids.add(pp)
+    pids.discard(os.getpid())
+    if not pids:
+        return
+    _kill_pids(pids, signal.SIGTERM)
+    remaining = _wait_gone(pids, 5.0)
+    pids.update(find_running_openvpn_pids())
+    survivors = [pid for pid in pids if proc_alive(pid)]
+    if survivors:
+        _kill_pids(survivors, signal.SIGKILL)
+        _wait_gone(survivors, 2.0)
+    left = sorted(set([pid for pid in pids if proc_alive(pid)] + find_running_openvpn_pids()))
+    if left:
+        raise StartFailure("无法终止 OpenVPN 进程（pid: %s）" % ", ".join(str(p) for p in left))
+
+
+def cleanup_locked():
+    """Stop everything, restore DNS and remove RUN_DIR. Caller holds the lock.
+
+    Returns (ok, error_message). On any failure the state directory (and DNS
+    backup, when present) is kept so a later status/stop/start can retry.
+    """
+    errors = []
+    try:
+        stop_watchdogs()
+    except Exception as exc:
+        errors.append("停止守护进程失败：" + _errstr(exc))
+    openvpn_stopped = True
+    try:
+        stop_openvpn()
+    except StartFailure as exc:
+        openvpn_stopped = False
+        errors.append(exc.message)
+    except Exception as exc:
+        openvpn_stopped = False
+        errors.append("停止 OpenVPN 失败：" + _errstr(exc))
+    if openvpn_stopped:
+        ipv6_error = restore_ipv6()
+        if ipv6_error:
+            errors.append(ipv6_error)
+        dns_error = restore_dns()
+        if dns_error:
+            errors.append(dns_error)
+    if errors:
+        return False, "；".join(errors)
+    err = remove_run_dir()
+    if err:
+        return False, err
+    return True, ""
+
+
+# ---------------------------------------------------------------------------
+# Config validation and sanitising
+# ---------------------------------------------------------------------------
+
+def split_args(line):
+    """Split one OpenVPN config line into arguments (quotes + backslash)."""
+    args = []
+    i = 0
+    n = len(line)
+    while i < n:
+        while i < n and line[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        buf = []
+        while i < n and line[i] not in " \t":
+            ch = line[i]
+            if ch in "\"'":
+                quote = ch
+                i += 1
+                while i < n and line[i] != quote:
+                    if line[i] == "\\" and i + 1 < n and line[i + 1] in (quote, "\\"):
+                        buf.append(line[i + 1])
+                        i += 2
+                    else:
+                        buf.append(line[i])
+                        i += 1
+                if i < n:
+                    i += 1
+            elif ch == "\\" and i + 1 < n:
+                buf.append(line[i + 1])
+                i += 2
+            else:
+                buf.append(ch)
+                i += 1
+        args.append("".join(buf))
+    return args
+
+
+def directive_from_token(token):
+    token = token.replace("\\", "").strip("\"'")
+    if "=" in token:
+        token = token.split("=", 1)[0]
+    if token.startswith("--"):
+        token = token[2:]
+    return token.strip().lower()
+
+
+def is_banned_directive(name):
+    if not name:
+        return False
+    if name in BANNED_DIRECTIVES:
+        return True
+    return any(name.startswith(prefix) for prefix in BANNED_PREFIXES)
+
+
+def sanitize_config(text):
+    """Validate an ovpn config and return the sanitised version.
+
+    - enforces the 128KB limit and rejects NUL bytes
+    - rejects dangerous directives (script hooks, plugins, management,
+      logging/daemon/path redirection, setenv, ...)
+    - strips user/group so openvpn keeps running as root
+    - replaces auth-user-pass with the helper-owned credentials file
+    - validates inline blocks, skipping them during directive checks
+    """
+    if not isinstance(text, str):
+        raise RequestError("config 必须是字符串")
+    if "\x00" in text:
+        raise RequestError("配置包含非法空字符")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        raw_bytes = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise RequestError("配置包含无效的 Unicode 字符")
+    if len(raw_bytes) > MAX_CONFIG_BYTES:
+        raise RequestError("配置过大：超过 128KB 上限")
+    if not text.strip():
+        raise RequestError("配置为空")
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    out = []
+    inline_tag = None
+    auth_done = False
+    for idx, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if inline_tag is not None:
+            if stripped == "</" + inline_tag + ">":
+                inline_tag = None
+            out.append(raw)
+            continue
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            out.append(raw)
+            continue
+        m_open = re.fullmatch(r"<([A-Za-z0-9_-]+)>", stripped)
+        if m_open:
+            tag = m_open.group(1).lower()
+            if tag not in INLINE_TAGS:
+                raise RequestError("配置第 %d 行包含不允许的内联块 <%s>" % (idx, m_open.group(1)))
+            inline_tag = tag
+            out.append(raw)
+            continue
+        if re.fullmatch(r"</([A-Za-z0-9_-]+)>", stripped):
+            raise RequestError("配置第 %d 行内联块闭合标签没有对应的开始标签" % idx)
+        tokens = split_args(stripped)
+        if not tokens:
+            out.append(raw)
+            continue
+        name = directive_from_token(tokens[0])
+        if name in ("user", "group"):
+            continue
+        if name == "auth-user-pass":
+            if not auth_done:
+                out.append("auth-user-pass " + CREDS_PATH)
+                auth_done = True
+            continue
+        if is_banned_directive(name):
+            raise RequestError("配置第 %d 行包含禁止的指令：%s" % (idx, name))
+        out.append(raw)
+    if inline_tag is not None:
+        raise RequestError("配置内联块 <%s> 未闭合" % inline_tag)
+    if not auth_done:
+        out.append("auth-user-pass " + CREDS_PATH)
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def extract_config_remote(cfg_text):
+    inline = None
+    for raw in (cfg_text or "").split("\n"):
+        stripped = raw.strip()
+        if inline is not None:
+            if stripped == "</" + inline + ">":
+                inline = None
+            continue
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            continue
+        m = re.fullmatch(r"<([A-Za-z0-9_-]+)>", stripped)
+        if m:
+            inline = m.group(1).lower()
+            continue
+        tokens = split_args(stripped)
+        if not tokens or directive_from_token(tokens[0]) != "remote" or len(tokens) < 2:
+            continue
+        host = tokens[1]
+        port = tokens[2] if len(tokens) >= 3 and tokens[2].isdigit() else "1194"
+        if ":" in host and not host.startswith("["):
+            host = "[" + host + "]"
+        return host + ":" + port
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Start request parsing
+# ---------------------------------------------------------------------------
+
+def normalize_dns(value):
+    if value is None:
+        return list(DEFAULT_DNS)
+    if not isinstance(value, list):
+        raise RequestError("dns 必须是 IP 地址列表")
+    if not value:
+        raise RequestError("dns 列表不能为空")
+    if len(value) > 8:
+        raise RequestError("dns 列表过长")
+    result = []
+    for item in value:
+        if not isinstance(item, str):
+            raise RequestError("dns 条目必须是字符串")
+        try:
+            ip = ipaddress.ip_address(item.strip())
+        except ValueError:
+            raise RequestError("dns 包含无效 IP 地址")
+        text = str(ip)
+        if text not in result:
+            result.append(text)
+    if not result:
+        raise RequestError("dns 列表不能为空")
+    return result
+
+
+def read_start_request():
+    try:
+        raw = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
+    except OSError:
+        raise RequestError("无法读取请求数据")
+    if len(raw) > MAX_STDIN_BYTES:
+        raise RequestError("请求数据过大")
+    if not raw.strip():
+        raise RequestError("缺少请求数据（stdin 为空）")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RequestError("请求数据不是有效的 UTF-8 JSON")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        raise RequestError("请求 JSON 格式无效")
+    if not isinstance(payload, dict):
+        raise RequestError("请求 JSON 必须是对象")
+    return payload
+
+
+def prepare_start(payload):
+    config = payload.get("config")
+    if not isinstance(config, str) or not config.strip():
+        raise RequestError("缺少或无效的 config 字段")
+    username = payload.get("username")
+    password = payload.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise RequestError("缺少用户名或密码")
+    for label, value in (("用户名", username), ("密码", password)):
+        if not value:
+            raise RequestError(label + "不能为空")
+        if "\n" in value or "\r" in value or "\x00" in value:
+            raise RequestError(label + "包含非法换行或空字符")
+        if len(value) > MAX_FIELD_LEN:
+            raise RequestError(label + "过长")
+    dns = normalize_dns(payload.get("dns"))
+    log_level = payload.get("log_level", 4)
+    if log_level is not None:
+        if isinstance(log_level, bool) or not isinstance(log_level, int) or not (0 <= log_level <= 11):
+            raise RequestError("log_level 无效")
+    sanitized = sanitize_config(config)
+    creds = (username + "\n" + password + "\n").encode("utf-8")
+    return sanitized, creds, dns
+
+
+# ---------------------------------------------------------------------------
+# OpenVPN launch, log parsing and connection wait
+# ---------------------------------------------------------------------------
+
+def find_openvpn_bin():
+    for candidate in ("/usr/sbin/openvpn", "/usr/bin/openvpn", "/sbin/openvpn"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("openvpn")
+    if found:
+        return found
+    raise StartFailure("未找到 OpenVPN 程序")
+
+
+def find_ip_bin():
+    for candidate in ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("ip") or "ip"
+
+
+def _run_ip_result(args, timeout=3.0):
+    try:
+        proc = subprocess.run(
+            [find_ip_bin()] + list(args),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            close_fds=True,
+        )
+    except Exception as exc:
+        return 1, "", _errstr(exc)
+    return proc.returncode, proc.stdout or "", (proc.stderr or "").strip()
+
+
+def _run_ip(args, timeout=3.0):
+    rc, out, _err = _run_ip_result(args, timeout)
+    return out if rc == 0 else ""
+
+
+def launch_openvpn():
+    """Run openvpn --daemon. Returns the daemonising parent's exit code."""
+    openvpn_bin = find_openvpn_bin()
+    try:
+        fd = os.open(LAUNCH_ERR_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise StartFailure("无法创建启动日志文件：" + _errstr(exc))
+    try:
+        os.fchmod(fd, 0o600)
+        cmd = [
+            openvpn_bin,
+            "--config", CONFIG_PATH,
+            "--log", LOG_PATH,
+            "--writepid", PID_PATH,
+            "--daemon", "jinniu-vpn",
+            "--cd", RUN_DIR,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=fd,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                timeout=15.0,
+            )
+            return proc.returncode
+        except subprocess.TimeoutExpired:
+            raise StartFailure("OpenVPN 启动过程超时")
+        except OSError as exc:
+            raise StartFailure("无法执行 OpenVPN：" + _errstr(exc))
+    finally:
+        os.close(fd)
+
+
+def read_log_text():
+    try:
+        size = os.path.getsize(LOG_PATH)
+        with open(LOG_PATH, "rb") as fh:
+            if size > 512 * 1024:
+                fh.seek(size - 512 * 1024)
+            data = fh.read()
+        return data.decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _tail_file(path, limit):
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > limit * 4:
+                fh.seek(size - limit * 4)
+            data = fh.read()
+        return data.decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+
+
+def collect_log_tail(limit=LOG_TAIL_LIMIT, prefer_log=False):
+    log_text = _tail_file(LOG_PATH, limit)
+    launch_text = _tail_file(LAUNCH_ERR_PATH, limit)
+    if prefer_log and log_text:
+        return log_text[-limit:]
+    combined = "\n".join(part for part in (launch_text, log_text) if part)
+    return combined[-limit:]
+
+
+def log_is_fatal(log_text):
+    if not log_text or "Initialization Sequence Completed" in log_text:
+        return False
+    if "AUTH_FAILED" in log_text:
+        return True
+    if "Options error" in log_text:
+        return True
+    if "Exiting due to fatal error" in log_text:
+        return True
+    if "Cannot open TUN/TAP" in log_text:
+        return True
+    if "TUN/TAP device" in log_text and "open failed" in log_text:
+        return True
+    return False
+
+
+def classify_failure(blob, timed_out=False):
+    blob = blob or ""
+    if "AUTH_FAILED" in blob or "auth-failure" in blob:
+        return "认证失败：用户名或密码错误"
+    if "Options error" in blob:
+        return "配置错误：OpenVPN 无法接受该配置"
+    if "Cannot open TUN/TAP" in blob or ("TUN/TAP device" in blob and "open failed" in blob):
+        return "无法创建 TUN/TAP 虚拟网卡"
+    if "Exiting due to fatal error" in blob:
+        return "OpenVPN 遇到致命错误并退出"
+    if timed_out:
+        return "连接超时：25 秒内未完成 VPN 初始化"
+    return "VPN 连接失败"
+
+
+_CONNECTED_AT_RE = re.compile(r"(?m)^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?: us=\d+)? Initialization Sequence Completed\s*$")
+
+
+def parse_connected_at(log_text):
+    matches = _CONNECTED_AT_RE.findall(log_text or "")
+    if matches:
+        try:
+            return int(time.mktime(time.strptime(matches[-1], "%Y-%m-%d %H:%M:%S")))
+        except (ValueError, OverflowError):
+            pass
+    return 0
+
+
+def detect_tun_ip(log_text):
+    dev = ""
+    m = re.search(r"TUN/TAP device (\S+) opened", log_text or "")
+    if m:
+        dev = m.group(1)
+    if not dev:
+        m = re.search(r"net_addr_v4_add: \d{1,3}(?:\.\d{1,3}){3}/\d+ dev (\S+)", log_text or "")
+        if m:
+            dev = m.group(1)
+    out = _run_ip(["-4", "-o", "addr", "show", "dev", dev]) if dev else ""
+    m = re.search(r"inet (\d{1,3}(?:\.\d{1,3}){3})/", out)
+    if m:
+        return m.group(1)
+    m = re.search(r"net_addr_v4_add: (\d{1,3}(?:\.\d{1,3}){3})/", log_text or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"ifconfig (\d{1,3}(?:\.\d{1,3}){3}) ", log_text or "")
+    if m:
+        return m.group(1)
+    return ""
+
+
+def detect_remote(log_text, cfg_text):
+    if log_text:
+        m = re.search(r"Peer Connection Initiated with \[AF_INET\](\d{1,3}(?:\.\d{1,3}){3}):(\d+)", log_text)
+        if m:
+            return m.group(1) + ":" + m.group(2)
+        m = re.search(r"Peer Connection Initiated with \[AF_INET6\]\[?([0-9a-fA-F:]+)\]?:(\d+)", log_text)
+        if m:
+            return "[" + m.group(1) + "]:" + m.group(2)
+    return extract_config_remote(cfg_text)
+
+
+def wait_for_connection():
+    started = time.monotonic()
+    seen_alive = False
+    while True:
+        if _cancelled():
+            raise StartFailure("启动已取消")
+        log_text = read_log_text()
+        alive_pids = find_running_openvpn_pids()
+        if "Initialization Sequence Completed" in log_text:
+            pid = read_pidfile()
+            if not (pid and proc_alive(pid)):
+                pid = alive_pids[0] if alive_pids else None
+            if pid and proc_alive(pid):
+                info = read_proc_stat(pid)
+                if info is not None:
+                    tun_ip = detect_tun_ip(log_text)
+                    remote = detect_remote(log_text, _read_text(CONFIG_PATH))
+                    connected_at = parse_connected_at(log_text) or int(time.time())
+                    return {
+                        "pid": pid,
+                        "pid_starttime": info["starttime"],
+                        "tun_ip": tun_ip,
+                        "remote": remote,
+                        "connected_at": connected_at,
+                    }
+        if log_is_fatal(log_text):
+            time.sleep(0.15)
+            tail = collect_log_tail()
+            raise StartFailure(classify_failure(tail), tail=tail)
+        if alive_pids:
+            seen_alive = True
+        else:
+            elapsed = time.monotonic() - started
+            if seen_alive or elapsed >= 1.2:
+                time.sleep(0.2)
+                tail = collect_log_tail()
+                raise StartFailure(classify_failure(tail), tail=tail)
+        if time.monotonic() - started >= CONNECT_TIMEOUT:
+            tail = collect_log_tail()
+            raise StartFailure(classify_failure(tail, timed_out=True), tail=tail)
+        time.sleep(POLL_INTERVAL)
+
+
+# ---------------------------------------------------------------------------
+# Watchdog
+# ---------------------------------------------------------------------------
+
+def spawn_watchdog(token, pid, starttime):
+    helper = os.path.realpath(__file__)
+    python = sys.executable or "/usr/bin/python3"
+    cmd = [python, helper, "_watchdog", token, str(pid), str(starttime)]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            cwd="/",
+        )
+    except OSError as exc:
+        raise StartFailure("无法启动守护进程：" + _errstr(exc))
+    _WD_PROCS.append(proc)
+    return proc.pid
+
+
+def cmd_watchdog(args):
+    if len(args) < 3:
+        return 2
+    try:
+        token = args[0]
+        pid = int(args[1])
+        starttime = int(args[2])
+    except ValueError:
+        return 2
+    if pid <= 1:
+        return 2
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    except Exception:
+        pass
+    lock = FileLock()
+    while True:
+        state = read_state()
+        if not state or state.get("token") != token:
+            return 0
+        if state.get("pid") != pid or state.get("pid_starttime") != starttime:
+            return 0
+        if proc_alive(pid, starttime):
+            time.sleep(WATCHDOG_INTERVAL)
+            continue
+        try:
+            got = lock.acquire(timeout=WATCHDOG_LOCK_TIMEOUT)
+        except OSError:
+            time.sleep(1.0)
+            continue
+        if not got:
+            lock.close()
+            time.sleep(1.0)
+            continue
+        result = None
+        try:
+            state2 = read_state()
+            if not state2 or state2.get("token") != token:
+                result = 0
+            elif not proc_alive(pid, starttime):
+                ok = False
+                last = ""
+                for _ in range(3):
+                    ok, last = cleanup_locked()
+                    if ok:
+                        break
+                    time.sleep(1.0)
+                if ok:
+                    result = 0
+                else:
+                    try:
+                        st = read_state()
+                        if st and st.get("token") == token:
+                            st["restore_error"] = last
+                            st["watchdog_pid"] = 0
+                            write_state(st)
+                    except Exception:
+                        pass
+                    result = 1
+        finally:
+            lock.release()
+        if result is not None:
+            return result
+        time.sleep(WATCHDOG_INTERVAL)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def do_start_locked(cfg, creds, dns):
+    if _cancelled():
+        raise StartFailure("启动已取消")
+    ensure_fresh_run_dir()
+    token = secrets.token_hex(16)
+    try:
+        backup = read_resolv()
+    except OSError as exc:
+        raise StartFailure("无法读取 /etc/resolv.conf：" + _errstr(exc))
+    try:
+        write_secure(BACKUP_PATH, backup, 0o600)
+        write_secure(CREDS_PATH, creds, 0o600)
+        write_secure(CONFIG_PATH, cfg.encode("utf-8"), 0o600)
+    except OSError as exc:
+        raise StartFailure("无法写入运行文件：" + _errstr(exc))
+    try:
+        is_link = os.path.islink(RESOLV_PATH)
+        state = {
+            "token": token,
+            "dns": list(dns),
+            "pid": 0,
+            "pid_starttime": 0,
+            "connected_at": 0,
+            "tun_ip": "",
+            "remote": "",
+            "watchdog_pid": 0,
+            "dns_written": False,
+            "ipv6_blocked": False,
+            "phase": "connecting",
+            "resolv_islink": bool(is_link),
+            "resolv_target": os.readlink(RESOLV_PATH) if is_link else "",
+        }
+    except OSError:
+        state = {
+            "token": token, "dns": list(dns), "pid": 0, "pid_starttime": 0,
+            "connected_at": 0, "tun_ip": "", "remote": "", "watchdog_pid": 0,
+            "dns_written": False, "ipv6_blocked": False, "phase": "connecting",
+        }
+    try:
+        write_state(state)
+    except OSError as exc:
+        raise StartFailure("无法写入状态文件：" + _errstr(exc))
+    if _cancelled():
+        raise StartFailure("启动已取消")
+
+    rc = launch_openvpn()
+    if rc != 0:
+        tail = collect_log_tail()
+        raise StartFailure(classify_failure(tail), tail=tail)
+    for path in (LOG_PATH, PID_PATH):
+        try:
+            if os.path.exists(path):
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+    info = wait_for_connection()
+    if _cancelled():
+        raise StartFailure("启动已取消")
+    state.update({
+        "pid": info["pid"],
+        "pid_starttime": info["pid_starttime"],
+        "tun_ip": info["tun_ip"],
+        "remote": info["remote"],
+        "connected_at": info["connected_at"],
+        "phase": "connected",
+    })
+    try:
+        write_state(state)
+    except OSError as exc:
+        raise StartFailure("无法更新状态文件：" + _errstr(exc))
+    if _cancelled():
+        raise StartFailure("启动已取消")
+
+    write_dns(dns)
+    state["dns_written"] = True
+    try:
+        write_state(state)
+    except OSError as exc:
+        raise StartFailure("无法更新状态文件：" + _errstr(exc))
+    if _cancelled():
+        raise StartFailure("启动已取消")
+
+    # OpenVPN only redirects IPv4; block the IPv6 default route so dual-stack
+    # clients fall back to IPv4 inside the tunnel instead of leaking/resetting.
+    # Record intent first so an abrupt exit right after adding still cleans up.
+    state["ipv6_blocked"] = True
+    try:
+        write_state(state)
+    except OSError as exc:
+        raise StartFailure("无法更新状态文件：" + _errstr(exc))
+    owned, ipv6_err = block_ipv6()
+    if ipv6_err:
+        state["ipv6_blocked"] = False
+        try:
+            write_state(state)
+        except OSError:
+            pass
+        raise StartFailure(ipv6_err)
+    if not owned:
+        state["ipv6_blocked"] = False
+        try:
+            write_state(state)
+        except OSError:
+            pass
+    if _cancelled():
+        raise StartFailure("启动已取消")
+
+    wd_pid = spawn_watchdog(token, info["pid"], info["pid_starttime"])
+    state["watchdog_pid"] = wd_pid
+    try:
+        write_state(state)
+    except OSError:
+        pass
+    time.sleep(0.08)
+    if not proc_alive(wd_pid):
+        raise StartFailure("守护进程启动失败")
+    if not proc_alive(info["pid"], info["pid_starttime"]):
+        tail = collect_log_tail()
+        raise StartFailure("OpenVPN 在连接建立后意外退出", tail=tail)
+    if _cancelled():
+        raise StartFailure("启动已取消")
+    return {
+        "ok": True,
+        "running": True,
+        "connected": True,
+        "tun_ip": info["tun_ip"],
+        "remote": info["remote"],
+        "pid": info["pid"],
+        "connected_at": info["connected_at"],
+    }
+
+
+def cmd_start():
+    try:
+        payload = read_start_request()
+        cfg, creds, dns = prepare_start(payload)
+    except RequestError as exc:
+        emit({"ok": False, "error": str(exc), "log_tail": ""})
+        return 0
+
+    _unlink_cancel()
+    lock = FileLock()
+    try:
+        got = lock.acquire(timeout=LOCK_TIMEOUT_START)
+    except OSError as exc:
+        lock.close()
+        emit({"ok": False, "error": "无法获取助手锁：" + _errstr(exc), "log_tail": ""})
+        return 0
+    if not got:
+        lock.close()
+        emit({"ok": False, "error": "助手正忙，请稍后重试", "log_tail": ""})
+        return 0
+
+    try:
+        if _cancelled():
+            emit({"ok": False, "error": "启动已取消", "log_tail": ""})
+            return 0
+        ok, err = cleanup_locked()
+        if not ok:
+            tail = collect_log_tail()
+            emit({"ok": False, "error": "清理旧连接失败：" + err, "log_tail": tail})
+            return 0
+        try:
+            result = do_start_locked(cfg, creds, dns)
+        except StartFailure as exc:
+            tail = exc.tail if exc.tail is not None else collect_log_tail()
+            cok, cerr = cleanup_locked()
+            msg = exc.message + ("" if cok else "；清理失败：" + cerr)
+            emit({"ok": False, "error": msg, "log_tail": tail})
+            return 0
+        except Exception as exc:
+            tail = collect_log_tail()
+            cok, cerr = cleanup_locked()
+            msg = "内部错误：" + type(exc).__name__ + ("" if cok else "；清理失败：" + cerr)
+            emit({"ok": False, "error": msg, "log_tail": tail})
+            return 0
+        emit(result)
+        return 0
+    finally:
+        lock.release()
+
+
+def cmd_stop():
+    _write_cancel()
+    lock = FileLock()
+    try:
+        got = lock.acquire(timeout=LOCK_TIMEOUT_STOP)
+    except OSError as exc:
+        lock.close()
+        emit({"ok": False, "error": "无法获取助手锁：" + _errstr(exc)})
+        return 0
+    if not got:
+        lock.close()
+        emit({"ok": False, "error": "助手正忙，请稍后重试"})
+        return 0
+    try:
+        _unlink_cancel()
+        ok, err = cleanup_locked()
+        if ok:
+            emit({"ok": True, "stopped": True})
+        else:
+            emit({"ok": False, "error": "停止失败：" + err})
+        return 0
+    finally:
+        lock.release()
+
+
+def cmd_status():
+    log_tail = collect_log_tail(limit=STATUS_TAIL_LIMIT, prefer_log=True)
+    lock = FileLock()
+    got = False
+    try:
+        got = lock.acquire(timeout=0.0)
+    except OSError:
+        got = False
+    try:
+        state = read_state()
+        alive_pids = find_running_openvpn_pids()
+        pid = alive_pids[0] if alive_pids else None
+        if pid is None and state:
+            sp = state.get("pid")
+            if isinstance(sp, int) and sp > 1 and proc_alive(sp, state.get("pid_starttime")):
+                pid = sp
+        if pid is None:
+            if got:
+                need = os.path.lexists(RUN_DIR) or os.path.lexists(BACKUP_PATH) or bool(find_watchdog_pids())
+                if need:
+                    ok, err = cleanup_locked()
+                    if not ok:
+                        note = "[helper] 清理未完成：" + err
+                        log_tail = (log_tail + "\n" + note).strip()[-STATUS_TAIL_LIMIT:]
+            emit({
+                "running": False,
+                "connected": False,
+                "tun_ip": "",
+                "remote": "",
+                "pid": 0,
+                "connected_at": 0,
+                "log_tail": log_tail,
+            })
+            return 0
+        log_text = read_log_text()
+        connected = "Initialization Sequence Completed" in log_text
+        tun_ip = ""
+        remote = ""
+        connected_at = 0
+        if connected:
+            use_state = bool(state and state.get("pid") == pid and state.get("connected_at"))
+            if use_state:
+                tun_ip = str(state.get("tun_ip") or "")
+                remote = str(state.get("remote") or "")
+                try:
+                    connected_at = int(float(state.get("connected_at") or 0))
+                except (TypeError, ValueError):
+                    connected_at = 0
+            if not tun_ip:
+                tun_ip = detect_tun_ip(log_text)
+            if not remote:
+                remote = detect_remote(log_text, _read_text(CONFIG_PATH))
+            if not connected_at:
+                connected_at = parse_connected_at(log_text) or int(time.time())
+        else:
+            remote = detect_remote(log_text, _read_text(CONFIG_PATH)) if log_text else ""
+        emit({
+            "running": True,
+            "connected": connected,
+            "tun_ip": tun_ip,
+            "remote": remote,
+            "pid": pid,
+            "connected_at": connected_at,
+            "log_tail": log_tail,
+        })
+        return 0
+    finally:
+        if got:
+            lock.release()
+        else:
+            lock.close()
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def _install_signal_handlers():
+    def _handler(signum, frame):
+        global _STOP_FLAG
+        _STOP_FLAG = True
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _handler)
+        except Exception:
+            pass
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd not in ("start", "stop", "status", "_watchdog"):
+        emit({"ok": False, "error": "未知命令"})
+        return 2
+    if os.geteuid() != 0:
+        emit({"ok": False, "error": "权限不足：需要 root 身份运行助手"})
+        return 1
+    if cmd == "_watchdog":
+        try:
+            return cmd_watchdog(argv[2:])
+        except Exception:
+            return 1
+    if cmd == "start":
+        _install_signal_handlers()
+        return cmd_start()
+    if cmd == "stop":
+        return cmd_stop()
+    return cmd_status()
+
+
+if __name__ == "__main__":
+    try:
+        _rc = main(sys.argv)
+    except Exception as _exc:
+        emit({"ok": False, "error": "内部错误：" + type(_exc).__name__})
+        try:
+            traceback.print_exc(file=sys.stderr)
+        except Exception:
+            pass
+        _rc = 1
+    sys.exit(_rc)
