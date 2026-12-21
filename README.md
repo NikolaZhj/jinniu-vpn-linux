@@ -274,6 +274,19 @@ jinniu-linux/
 - 异常恢复：`kill -9 openvpn` 后 <0.5 秒自动恢复 DNS 与路由；`kill -9 openvpn` + watchdog 后由 `status` 触发兜底清理。
 - 安装/卸载：`install.sh` 可重复执行；`uninstall.sh` 幂等，在 VPN 连接中卸载会先断开并恢复网络。
 
+## 测试记录（Windows x64 CI）
+
+Windows 版无法在当前 Linux ARM64 主机上直接运行，构建与端到端验证由 GitHub Actions `windows-latest`（Windows Server 2025，10.0.26100）完成，工作流见 [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml)。
+
+- 构建：Python 3.12.10 x64 + PyInstaller onefile，产物 `jinniu-vpn_1.0.1_windows_x64.exe`（47,764,800 字节）；构建后 `--version` 冒烟测试确认可在 Windows 启动并输出版本。
+- 自检（`--self-test --install-openvpn`）：资源文件、配置清洗、OpenVPN 2.6.22 MSI 静默安装（`openvpn.exe` / `tapctl.exe`、TAP-Windows6 网卡枚举）、IPv6 防火墙规则增删回环、API 配置读取、offscreen 登录窗口截图全部通过。
+- 端到端（`--e2e`，真实 VIP 账号经 Actions Secrets 注入，报告不输出用户名与密码）：
+  - 登录成功（`user_id=919140`，`is_member=1`，到期 2027-01-18）；线路接口返回 84 条极速线路（9 个地区）+ 38 条免费线路（3 个地区）。
+  - 连接香港 02（uid 10594，`118.107.46.159:1159`）耗时 8.77 秒，`tun_ip=10.3.1.33`，数据面探测 `tcp=ok dns=ok (0.2s)`。
+  - 隧道内 `ipinfo.io` 200（出口 `118.107.46.159` / Hong Kong / AS152194）、Google `generate_204` 204、系统 DNS 解析成功；`chatgpt.com` / `api.openai.com` 返回 403 为香港节点 Cloudflare 地区限制，非连接重置（美国节点在 Linux 端实测 200）。
+  - 连接期间 IPv6 防火墙规则存在；断开耗时 0.22 秒，OpenVPN 进程退出、百度直连 200、IPv6 规则已移除。
+- 踩坑记录：OpenVPN 配置文件会把反斜杠当作 shell 转义符，Windows 凭据路径必须写成正斜杠（或双反斜杠），否则 OpenVPN 在解析阶段直接退出（已修复并加入自检断言）。
+
 ## 常见问题
 
 - **登录提示网络错误？** 确认设备可访问上述三个 API 域名（Cloudflare）且系统时间正确；客户端会自动轮换域名重试。
