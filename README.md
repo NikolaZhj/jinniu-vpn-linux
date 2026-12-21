@@ -104,7 +104,7 @@ sudo apt-get install -y ./dist/jinniu-vpn_1.0.1_arm64.deb
 
 ### 方式 C：Windows x64 单文件 .exe
 
-从 [Releases](https://github.com/NikolaZhj/jinniu-vpn-linux/releases/tag/v1.0.1) 下载 `jinniu-vpn_1.0.1_windows_x64.exe`（及 `.sha256`），双击运行：
+从 [Releases](https://github.com/NikolaZhj/jinniu-vpn-linux/releases/tag/v1.0.1) 下载 `jinniu-vpn_1.0.1_windows_x64.exe`（及 `.sha256`），双击运行。当前 Release 的 SHA256 为 `9761c8212ca6f7fbf9f0dde99cd394ab7889c86c8431906a37deb6fb547e7ba9`，可在 PowerShell 中用 `Get-FileHash .\jinniu-vpn_1.0.1_windows_x64.exe -Algorithm SHA256` 校验。
 
 1. 首次运行会弹出 UAC 提示（程序清单已请求管理员权限），请选择「是」；若未自动提权，也可右键「以管理员身份运行」。
 2. 首次点击连接时，客户端会自动静默安装内置的 OpenVPN 2.6.22（含 TAP-Windows6 驱动），约 20–60 秒，仅需一次；无需手动安装 OpenVPN。
@@ -278,7 +278,7 @@ jinniu-linux/
 
 Windows 版无法在当前 Linux ARM64 主机上直接运行，构建与端到端验证由 GitHub Actions `windows-latest`（Windows Server 2025，10.0.26100）完成，工作流见 [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml)。
 
-- 构建：Python 3.12.10 x64 + PyInstaller onefile，产物 `jinniu-vpn_1.0.1_windows_x64.exe`（47,764,800 字节）；构建后 `--version` 冒烟测试确认可在 Windows 启动并输出版本。
+- 构建：Python 3.12.10 x64 + PyInstaller onefile，Release 产物 `jinniu-vpn_1.0.1_windows_x64.exe`（47,763,625 字节，SHA256 `9761c8212ca6f7fbf9f0dde99cd394ab7889c86c8431906a37deb6fb547e7ba9`）；构建后 `--version` 冒烟测试确认可在 Windows 启动并输出版本（`金牛加速器 1.0.1 (Windows x64)`）。
 - 自检（`--self-test --install-openvpn`）：资源文件、配置清洗、OpenVPN 2.6.22 MSI 静默安装（`openvpn.exe` / `tapctl.exe`、TAP-Windows6 网卡枚举）、IPv6 防火墙规则增删回环、API 配置读取、offscreen 登录窗口截图全部通过。
 - 端到端（`--e2e`，真实 VIP 账号经 Actions Secrets 注入，报告不输出用户名与密码）：
   - 登录成功（`user_id=919140`，`is_member=1`，到期 2027-01-18）；线路接口返回 84 条极速线路（9 个地区）+ 38 条免费线路（3 个地区）。
