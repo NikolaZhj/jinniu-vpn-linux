@@ -1,9 +1,11 @@
-# 金牛加速器 · Linux ARM64 移植版
+# 金牛加速器 · Linux ARM64 / Windows x64 移植版
 
-> 将 Android 应用「金牛加速器」（`com.jinniu.accelerator.sfds14`，v1.0.1）移植为 Linux ARM64 桌面客户端。
-> 使用原版金牛加速器 VIP 账号登录，直连官方 API 获取线路与 OpenVPN 配置，通过系统 OpenVPN 建立加密隧道。
+> 将 Android 应用「金牛加速器」（`com.jinniu.accelerator.sfds14`，v1.0.1）移植为 Linux ARM64 与 Windows x64 桌面客户端。
+> 使用原版金牛加速器 VIP 账号登录，直连官方 API 获取线路与 OpenVPN 配置，通过 OpenVPN 建立加密隧道。
 >
 > 源码仓库：<https://github.com/NikolaZhj/jinniu-vpn-linux> · 安装包下载：[Releases v1.0.1](https://github.com/NikolaZhj/jinniu-vpn-linux/releases/tag/v1.0.1)
+>
+> Linux ARM64：`jinniu-vpn_1.0.1_arm64.deb`（或源码安装） · Windows x64：`jinniu-vpn_1.0.1_windows_x64.exe`（单文件免安装）
 
 ![首页](docs/screenshots/home.png)
 
@@ -30,14 +32,26 @@
 - **个人中心**：账号资料、安全邮箱、修改密码、购买记录、在线客服 / 客服邮箱 / 官网、关于我们、用户协议、隐私政策、清除缓存、退出登录。
 - **桌面界面**：PyQt6 深色主题，支持 X11 与 Wayland；复用原版 logo、背景图、国旗、支付图标；中文界面。
 - **系统托盘（Steam++ 风格）**：关闭窗口默认最小化到托盘并保持 VPN 连接；托盘图标带状态角标与提示文本，左键恢复主界面，右键菜单可查看状态、一键连接/取消/断开、跳转各页面、切换「关闭窗口时最小化到托盘」、退出应用。
+- **跨平台**：Linux ARM64 使用系统 OpenVPN + 受限 root helper；Windows x64 使用原生 OpenVPN 后端（单文件 `.exe` 内置 OpenVPN 2.6.22 与 TAP-Windows6 驱动，首次连接自动安装），两端共用同一套界面、账号、线路与支付逻辑。
 
 ## 环境要求
+
+### Linux ARM64
 
 - Linux ARM64（aarch64）桌面环境，X11 或 Wayland（已在 KDE Plasma Wayland 与 xcb 验证）
 - Python 3.10+（实测 Python 3.14）
 - PyQt6（实测 6.10.2）、cryptography（实测 46.0.5）、qrcode（可选，实测 8.2）
 - OpenVPN 2.5+（实测 2.7.0，需带 LZO 支持），`/dev/net/tun` 可用
 - `sudo`（仅安装时使用一次，安装后连接/断开由受限 helper 免密完成）
+
+### Windows x64
+
+- Windows 10 / 11 x64 桌面环境（已在 GitHub Actions `windows-latest` 构建并实测）
+- 无需安装 Python、PyQt6 或 OpenVPN：单文件 `.exe` 已内置全部依赖与 OpenVPN 2.6.22 安装包
+- 需要管理员权限（UAC）：用于首次连接时安装 OpenVPN / TAP-Windows6 驱动、创建虚拟网卡与配置路由/防火墙规则
+- 需能访问官方 API 域名（Cloudflare）
+
+### Linux 依赖安装
 
 Debian / Ubuntu（含 Kylin、UOS 等同类发行版）：
 
@@ -87,6 +101,20 @@ sudo apt-get install -y ./dist/jinniu-vpn_1.0.1_arm64.deb
 - 依赖：`python3 (>= 3.10)`、`python3-pyqt6`、`python3-cryptography`、`python3-qrcode`、`openvpn`、`sudo`、`iproute2`（由 apt 自动补齐）。
 - 卸载：`sudo apt-get remove jinniu-vpn`（卸载前会先断开正在运行的 VPN 并恢复 DNS 与 IPv6 路由）；`sudo apt-get purge jinniu-vpn` 额外清理 sudoers 与运行目录；`~/.config/jinniu-vpn/` 用户配置会保留，可手工删除。
 - `.deb` 与源码安装共用 helper、图标、启动器、桌面入口和 sudoers 路径；安装后重新启动应用即可使用 `/opt/jinniu-vpn/` 下的版本，移动源码目录不影响 `.deb` 版本。
+
+### 方式 C：Windows x64 单文件 .exe
+
+从 [Releases](https://github.com/NikolaZhj/jinniu-vpn-linux/releases/tag/v1.0.1) 下载 `jinniu-vpn_1.0.1_windows_x64.exe`（及 `.sha256`），双击运行：
+
+1. 首次运行会弹出 UAC 提示（程序清单已请求管理员权限），请选择「是」；若未自动提权，也可右键「以管理员身份运行」。
+2. 首次点击连接时，客户端会自动静默安装内置的 OpenVPN 2.6.22（含 TAP-Windows6 驱动），约 20–60 秒，仅需一次；无需手动安装 OpenVPN。
+3. 用 VIP 账号登录（用户名或邮箱 + 密码）→ 选择线路 → 一键连接；连接成功后系统托盘出现带状态角标的金牛图标，关闭主窗口默认最小化到托盘并保持连接。
+4. 退出应用请使用托盘右键菜单「退出金牛加速器」（或取消「关闭窗口时最小化到托盘」后关闭窗口），退出时会自动断开 VPN 并清理防火墙规则。
+
+- 单文件免安装：无需 Python 或其他依赖；运行数据在 `%APPDATA%\jinniu-vpn\`（`state.json` 保存登录态与选中线路；`run\` 为临时 OpenVPN 配置、凭据与日志，断开即清理）。
+- 未做代码签名，Windows SmartScreen 可能提示「Windows 已保护你的电脑」：点击「更多信息」→「仍要运行」。
+- 卸载：退出应用后删除 `.exe` 与 `%APPDATA%\jinniu-vpn\`；如需彻底移除 OpenVPN/TAP 驱动，可在「设置 → 应用」中卸载 OpenVPN。
+- CI / 本地构建：在 GitHub Actions 手动运行 `Build Windows x64`（workflow_dispatch）或推送 `v*` 标签自动触发；工作流会下载并校验 OpenVPN MSI、用 PyInstaller 打包、执行自检与真实 VIP 端到端测试，再上传 `.exe` 与 `.sha256` 到 Release。本地构建需 Windows x64 + Python 3.12：`pip install -r packaging/windows/requirements-build.txt`，把 `OpenVPN-2.6.22-I001-amd64.msi` 放到 `packaging/windows/`，再执行 `pyinstaller packaging/windows/jinniu-vpn.spec --noconfirm --distpath dist/windows --workpath build/windows`。
 
 ## 使用说明
 
@@ -143,27 +171,53 @@ UI (Gold) ──sudo -n──▶ /usr/local/lib/jinniu/jinniu-helper start  (std
 - 安全措施：`/run/jinniu-vpn` 与锁文件仅 root 可访问；拒绝 `up/down/script-security/plugin/management/daemon/log/writepid/cd/chroot/setenv` 等危险 OpenVPN 指令；sudoers 只授权该 helper 可执行文件，不通配任意命令。
 - 已知限制：单实例（并发 `start` 最多等待约 35 秒）；仅全局隧道；依赖 `/etc/resolv.conf` 为普通文件或指向普通文件的符号链接；异常 `kill -9` 后 OpenVPN 自建的服务器 `/32` 主机路由可能残留（正常断开不残留）；IPv6 blackhole 需系统存在 `ip -6 route` 与默认 IPv6 路由（无 IPv6 网络时自动跳过）。
 
+## Windows 连接机制（原生 OpenVPN）
+
+Windows 版不依赖 Linux helper，而是由提权后的应用进程直接管理 OpenVPN：
+
+```text
+jinniu-vpn.exe (UAC 管理员)
+  ├─ 首次连接：检查 openvpn.exe ≥ 2.6 与 TAP 网卡；缺失时 msiexec /i 内置 MSI /qn 静默安装 OpenVPN 2.6.22
+  ├─ 清洗配置：去除 user/group/persist-key 等非 Windows 指令，auth-user-pass 指向 %APPDATA%\jinniu-vpn\run\creds.txt
+  │            追加 windows-driver tap-windows6、block-outside-dns、verb 4
+  ├─ 启动 openvpn.exe --config ... --management 127.0.0.1 <随机端口>（隐藏控制台）
+  ├─ 添加 Windows 防火墙出站规则 JinniuVPN-Block-IPv6（阻止 2000::/3 IPv6 直连泄漏）
+  ├─ 轮询日志直到 Initialization Sequence Completed（≤30s）；解析隧道 IP 与 remote
+  └─ 断开：management signal SIGTERM → 等待退出 → taskkill /F 兜底 → 删除 IPv6 防火墙规则与临时文件
+```
+
+- **OpenVPN / TAP 自动安装**：`ensure_openvpn()` 检查系统中已安装的 OpenVPN（≥ 2.6）与 TAP 适配器；缺失时静默安装内置的 `OpenVPN-2.6.22-I001-amd64.msi`，并通过 `tapctl list` 检查适配器；如仍无适配器，则执行 `tapctl create --hwid root\tap0901 --name JinniuVPN` 创建。仅首次连接需要安装，后续直接复用。
+- **配置清洗**：由官方下发的 ovpn 配置经白名单内联块校验后，移除 `user/group/persist-key` 等 Linux 指令，`auth-user-pass` 改为绝对路径凭据文件，并追加 `windows-driver tap-windows6`、`block-outside-dns` 与 `verb 4`。
+- **DNS 防泄漏**：OpenVPN 的 `block-outside-dns` 在隧道外阻止明文 DNS，解析走服务端推送的 `8.8.8.8` / `4.4.4.4`。
+- **IPv6 防泄漏**：连接开始后通过 `netsh advfirewall firewall add rule ... dir=out action=block protocol=any remoteip=2000::/3` 添加名为 `JinniuVPN-Block-IPv6` 的出站规则，让 IPv6 连接快速失败并回退 IPv4；断开、退出或检测到上次异常残留时删除该规则。
+- **进程与清理**：停止时先通过 management 端口发送 `signal SIGTERM`，超时后 `taskkill /F` 兜底；临时配置、凭据与状态文件位于 `%APPDATA%\jinniu-vpn\run\`，断开即删除；若进程被强杀，下次启动/连接前会清理残留的防火墙规则与文件。日志位于 `%APPDATA%\jinniu-vpn\run\openvpn.log`。
+- **与 Linux 版差异**：Windows 版以管理员权限运行 GUI 进程，不安装 Windows 服务；应用退出（托盘「退出金牛加速器」）会断开隧道并清理；同样仅支持全局隧道，应用可最小化到托盘常驻。
+
 ## 项目结构
 
 ```text
 jinniu-linux/
 ├── jinniu_app/
-│   ├── __main__.py            # 应用入口（--version 等）
-│   ├── constants.py           # 配色、国家/地区、支付方式、API 域名与协议常量
+│   ├── __main__.py            # 应用入口（--version / --self-test / --e2e；Windows 自动 UAC 提权）
+│   ├── constants.py           # 配色、国家/地区、支付方式、API 域名与协议常量（跨平台路径）
 │   ├── crypto.py              # V4Crypto：请求 X25519+HKDF-SHA256+AES-GCM、响应信封解密
 │   ├── api.py                 # 官方 HTTP API 客户端（三域名回退、JWT、Dio UA）
-│   ├── state.py               # 本地状态 ~/.config/jinniu-vpn/state.json（0600）
-│   ├── vpn.py                 # helper 调用封装与状态解析
+│   ├── state.py               # 本地状态（Linux ~/.config/jinniu-vpn、Windows %APPDATA%\jinniu-vpn）
+│   ├── vpn.py                 # VPN 后端选择：Linux helper / Windows WindowsVpnController
+│   ├── winvpn.py              # Windows 原生 OpenVPN 后端（MSI 安装、TAP、配置清洗、IPv6 防火墙、进程管理）
 │   ├── netcheck.py            # 隧道数据面探测（TCP + 原始 UDP DNS）
 │   ├── controller.py          # 应用状态与业务编排（登录、线路、连接回退、订单）
-│   ├── helper/jinniu-helper   # root 提权助手（纯 Python 标准库）
+│   ├── helper/jinniu-helper   # Linux root 提权助手（纯 Python 标准库）
 │   └── ui/                    # PyQt6 界面：登录窗、主窗、四页、对话框、组件、主题、图标、系统托盘（tray.py）
 ├── assets/                    # 原版图片、国旗、支付图标、应用图标
 ├── docs/screenshots/          # 脱敏截图（demo 数据）
-├── resources/icon.png         # 应用图标
-├── packaging/build_deb.sh     # 构建 Linux ARM64 .deb（输出到 dist/）
-├── install.sh / uninstall.sh  # 安装 / 卸载脚本
-├── run.sh                     # 源码启动脚本
+├── resources/icon.png|icon.ico # 应用图标（Linux / Windows）
+├── packaging/
+│   ├── build_deb.sh           # 构建 Linux ARM64 .deb（输出到 dist/）
+│   └── windows/               # Windows 构建：entry.py、jinniu-vpn.spec、requirements-build.txt
+├── .github/workflows/build-windows.yml  # GitHub Actions：构建 Windows x64 exe、自检、E2E、发布 Release
+├── install.sh / uninstall.sh  # Linux 安装 / 卸载脚本
+├── run.sh                     # Linux 源码启动脚本
 └── README.md
 ```
 

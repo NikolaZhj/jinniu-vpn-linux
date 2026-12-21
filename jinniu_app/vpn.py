@@ -8,16 +8,7 @@ import subprocess
 from typing import Any
 
 from .constants import HELPER_PATH, IS_WINDOWS, OPENVPN_DNS
-
-
-class VpnError(Exception):
-    """Raised when the helper cannot start/stop the tunnel."""
-
-    def __init__(self, message: str, log_tail: str = "", raw: Any = None) -> None:
-        super().__init__(message)
-        self.message = message
-        self.log_tail = log_tail
-        self.raw = raw
+from .errors import VpnError  # re-exported for existing callers
 
 
 def _extract_json(text: str) -> dict[str, Any] | None:

@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .constants import CONFIG_DIR, IS_WINDOWS, OPENVPN_MSI_NAME, ROOT_DIR
-from .vpn import VpnError
+from .errors import VpnError
 
 CREATE_NO_WINDOW = 0x08000000
 RUN_DIR = CONFIG_DIR / "run"
