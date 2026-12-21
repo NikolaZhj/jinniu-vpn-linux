@@ -42,6 +42,7 @@ RUN_DIR = CONFIG_DIR / "run"
 CONFIG_FILE = RUN_DIR / "current.ovpn"
 CREDS_FILE = RUN_DIR / "creds.txt"
 LOG_FILE = RUN_DIR / "openvpn.log"
+ERR_FILE = RUN_DIR / "openvpn-stderr.log"
 STATE_FILE = RUN_DIR / "state.json"
 MSI_LOG_FILE = RUN_DIR / "openvpn-msi.log"
 
@@ -291,7 +292,11 @@ def build_windows_config(config_text: str, creds_path: Path, extra_lines: list[s
         raise ValueError(f"unterminated inline block <{in_inline}>")
     if skip_until is not None:
         raise ValueError(f"unterminated inline block <{skip_until}>")
-    out.append(f'auth-user-pass "{creds_path}"')
+    # OpenVPN treats backslashes in config files as shell escapes, so a
+    # Windows path must be written with doubled backslashes (see the
+    # "Bad backslash usage" warning in OpenVPN's option parser).
+    creds_arg = str(creds_path).replace("\\", "/")
+    out.append(f'auth-user-pass "{creds_arg}"')
     out.append("windows-driver tap-windows6")
     out.append("block-outside-dns")
     out.append("verb 4")
@@ -678,7 +683,7 @@ class WindowsVpnController:
             RUN_DIR.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise VpnError("无法创建临时运行目录", log_tail=str(exc)) from exc
-        for p in (STATE_FILE, CONFIG_FILE, CREDS_FILE, LOG_FILE):
+        for p in (STATE_FILE, CONFIG_FILE, CREDS_FILE, LOG_FILE, ERR_FILE):
             try:
                 p.unlink()
             except OSError:
@@ -722,18 +727,29 @@ class WindowsVpnController:
             str(port),
         ]
         self._notify(progress, "正在启动 OpenVPN 隧道…")
+        err_handle = None
         try:
+            try:
+                err_handle = open(ERR_FILE, "wb")
+            except OSError:
+                err_handle = None
             proc = subprocess.Popen(
                 args,
                 cwd=str(RUN_DIR),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=err_handle if err_handle is not None else subprocess.DEVNULL,
                 close_fds=True,
                 **_hidden_kwargs(),
             )
         except OSError as exc:
             raise VpnError("无法启动 OpenVPN 进程", log_tail=str(exc)) from exc
+        finally:
+            if err_handle is not None:
+                try:
+                    err_handle.close()
+                except OSError:
+                    pass
 
         with self._lock:
             self._proc = proc
@@ -774,6 +790,11 @@ class WindowsVpnController:
             time.sleep(0.25)
 
         log_text = _read_text(LOG_FILE)
+        err_text = _read_text(ERR_FILE)
+        if err_text:
+            log_text = (log_text.rstrip() + "\n[stderr]\n" + err_text).strip()
+        else:
+            log_text = log_text.strip()
         if not connected:
             self._stop_process(proc, port, None)
             unblock_ipv6()
@@ -865,7 +886,7 @@ class WindowsVpnController:
             self._stop_process(proc, target_port, state)
         unblock_ipv6()
         self._ipv6_blocked = False
-        for p in (STATE_FILE, CONFIG_FILE, CREDS_FILE):
+        for p in (STATE_FILE, CONFIG_FILE, CREDS_FILE, ERR_FILE):
             try:
                 p.unlink()
             except OSError:

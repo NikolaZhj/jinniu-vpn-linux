@@ -180,13 +180,16 @@ def _run_self_test(output: str | None, screenshot: str | None, install_openvpn: 
         )
         creds = Path(r"C:\ProgramData\Jinniu VPN\creds file.txt")
         sanitized = winvpn.build_windows_config(sample, creds)
+        creds_in_config = str(creds).replace("\\", "/")
+        auth_lines = [ln for ln in sanitized.splitlines() if ln.lower().startswith("auth-user-pass")]
         sanitize_ok = (
             "user nobody" not in sanitized
             and "group nogroup" not in sanitized
             and "persist-key" not in sanitized
             and "plugin" not in sanitized
             and "up /tmp/evil.sh" not in sanitized
-            and 'auth-user-pass "' + str(creds) + '"' in sanitized
+            and auth_lines == ['auth-user-pass "' + creds_in_config + '"']
+            and "\\" not in (auth_lines[0] if auth_lines else "")
             and "windows-driver tap-windows6" in sanitized
             and "block-outside-dns" in sanitized
             and "<ca>" in sanitized
@@ -446,7 +449,7 @@ def _run_e2e(output: str | None, keep_temp: bool) -> int:
             try:
                 diag["run_files"] = sorted(p.name for p in run_dir.glob("*")) if run_dir.is_dir() else []
                 logs: dict = {}
-                for name in ("openvpn.log", "openvpn-msi.log"):
+                for name in ("openvpn.log", "openvpn-stderr.log", "openvpn-msi.log"):
                     p = run_dir / name
                     if p.is_file():
                         logs[name] = p.read_text(encoding="utf-8", errors="replace")[-5000:]
@@ -455,14 +458,15 @@ def _run_e2e(output: str | None, keep_temp: bool) -> int:
                 diag["run_logs_error"] = str(fs_exc)
             if C.IS_WINDOWS:
                 try:
-                    from .winvpn import _find_openvpn, _openvpn_version, _run_hidden, _tapctl_list, _tapctl_path
+                    from .winvpn import _run_hidden
 
-                    exe = _find_openvpn()
+                    vpn = controller.vpn
+                    exe = vpn._find_openvpn()
                     diag["openvpn_exe"] = str(exe) if exe else ""
-                    diag["openvpn_version"] = _openvpn_version(exe) if exe else None
+                    diag["openvpn_version"] = vpn._openvpn_version(exe) if exe else None
                     if exe:
-                        tapctl = _tapctl_path(exe)
-                        adapters, raw, rc = _tapctl_list(tapctl)
+                        tapctl = vpn._tapctl_path(exe)
+                        adapters, raw, rc = vpn._tapctl_list(tapctl)
                         diag["tapctl"] = {"rc": rc, "adapters": adapters, "raw": raw[-1200:]}
                         try:
                             show = _run_hidden([str(exe), "--show-adapters"], timeout=15.0)
