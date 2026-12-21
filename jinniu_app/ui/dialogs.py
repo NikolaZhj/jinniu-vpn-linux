@@ -22,6 +22,7 @@ from ..constants import (
     ACCENT,
     ACCENT_LIGHT,
     APP_NAME,
+    APP_PLATFORM,
     APP_VERSION,
     DANGER,
     GOLD_LIGHT,
@@ -631,8 +632,8 @@ class AboutDialog(BaseDialog):
         col = QVBoxLayout()
         col.setSpacing(4)
         col.addWidget(label(APP_NAME, "", 20, 800, TEXT))
-        col.addWidget(label(f"Linux ARM64 移植版  v{APP_VERSION}", "", 12, 600, ACCENT_LIGHT))
-        col.addWidget(label("为金牛加速器 VIP 账号打造的 Linux 桌面客户端", "", 12, 400, TEXT_MUTED, wrap=True))
+        col.addWidget(label(f"{APP_PLATFORM} 移植版  v{APP_VERSION}", "", 12, 600, ACCENT_LIGHT))
+        col.addWidget(label(f"为金牛加速器 VIP 账号打造的 {APP_PLATFORM} 桌面客户端", "", 12, 400, TEXT_MUTED, wrap=True))
         top.addLayout(col, 1)
         self.body.addLayout(top)
         self.body.addWidget(hline())
@@ -652,7 +653,7 @@ class AboutDialog(BaseDialog):
             row.addWidget(val, 1)
             self.body.addLayout(row)
         self.body.addWidget(hline())
-        disc = label("本客户端依据 Android 版金牛加速器 1.0.1 移植，仅用于已订阅账号在 Linux ARM64 桌面端连接使用。所有线路、账号与支付服务均由原服务提供方运营，本客户端不存储您的账号密码与支付信息。", "", 11, 400, TEXT_MUTED, wrap=True)
+        disc = label(f"本客户端依据 Android 版金牛加速器 1.0.1 移植，仅用于已订阅账号在 {APP_PLATFORM} 桌面端连接使用。所有线路、账号与支付服务均由原服务提供方运营，本客户端不存储您的账号密码与支付信息。", "", 11, 400, TEXT_MUTED, wrap=True)
         self.body.addWidget(disc)
         site_btn = make_button("访问官网", "soft", "external", height=40)
         site_btn.clicked.connect(lambda: _open_url(self.main_site))

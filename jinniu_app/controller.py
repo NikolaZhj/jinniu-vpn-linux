@@ -393,6 +393,15 @@ class AppController:
             "助手",
             "sudo",
             "install.sh",
+            "管理员",
+            "权限",
+            "组件安装",
+            "openvpn 组件",
+            "openvpn 安装",
+            "未找到 openvpn",
+            "tap-windows",
+            "msiexec",
+            "驱动",
             "auth_failed",
         )
         return not any(word in msg for word in non_retryable)
@@ -549,7 +558,13 @@ class AppController:
         self._notify(progress, "正在建立安全隧道…")
         self.state.set("last_connected_at", time.time())
         try:
-            res = self.vpn.start(config, uname, passwd)
+            res = self.vpn.start(
+                config,
+                uname,
+                passwd,
+                progress=lambda text: self._notify(progress, text),
+                cancelled=self._cancelled,
+            )
         except VpnError as exc:
             if self._cancelled():
                 raise ConnectError("已取消连接") from exc

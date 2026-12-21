@@ -1,0 +1,149 @@
+name: Build Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_release:
+        description: "Upload the built .exe to the GitHub Release"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Release tag to attach assets to"
+        type: string
+        default: "v1.0.1"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      MSI_URL: https://swupdate.openvpn.net/community/releases/OpenVPN-2.6.22-I001-amd64.msi
+      MSI_SHA256: 1e1bb9a712990d1b2b961de7e8df3384964e4fb6f6776a100840f0d9a82ed507
+      MSI_PATH: packaging/windows/OpenVPN-2.6.22-I001-amd64.msi
+      APP_VERSION: "1.0.1"
+      JINNIU_USER: ${{ secrets.JINNIU_USER }}
+      JINNIU_PASS: ${{ secrets.JINNIU_PASS }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Download and verify OpenVPN MSI
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path packaging/windows | Out-Null
+          curl.exe -L --fail --retry 3 -o "$env:MSI_PATH" "$env:MSI_URL"
+          $hash = (Get-FileHash -Algorithm SHA256 "$env:MSI_PATH").Hash.ToLower()
+          Write-Host "MSI SHA256: $hash"
+          if ($hash -ne $env:MSI_SHA256) { throw "OpenVPN MSI checksum mismatch" }
+          Get-Item "$env:MSI_PATH" | Select-Object Name, Length
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r packaging/windows/requirements-build.txt
+
+      - name: Build executable (PyInstaller)
+        run: |
+          pyinstaller packaging/windows/jinniu-vpn.spec --noconfirm --distpath dist/windows --workpath build/windows
+          Get-ChildItem dist/windows
+
+      - name: Version smoke test
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "dist/windows/jinniu-vpn.exe"
+          $out = Join-Path $PWD "dist/windows/version.txt"
+          $p = Start-Process -FilePath $exe -ArgumentList @("--version", "--output", $out) -Wait -PassThru -NoNewWindow
+          if (Test-Path $out) { Get-Content $out }
+          if ($p.ExitCode -ne 0) { throw "version check failed: exit $($p.ExitCode)" }
+          if (-not (Select-String -Path $out -Pattern "Windows x64" -Quiet)) { throw "version output does not contain Windows x64" }
+
+      - name: Self-test (UI, assets, OpenVPN install, TAP adapter, IPv6 firewall)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          JINNIU_CONFIG_DIR: ${{ runner.temp }}\jinniu-selftest
+        run: |
+          $exe = Join-Path $PWD "dist/windows/jinniu-vpn.exe"
+          $out = Join-Path $PWD "dist/windows/smoke.json"
+          $shot = Join-Path $PWD "dist/windows/selftest-login.png"
+          $p = Start-Process -FilePath $exe -ArgumentList @("--self-test", "--install-openvpn", "--output", $out, "--screenshot", $shot) -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(420000)) { try { $p.Kill() } catch {}; throw "self-test timed out" }
+          if (Test-Path $out) { Get-Content $out }
+          if ($p.ExitCode -ne 0) { throw "self-test failed: exit $($p.ExitCode)" }
+
+      - name: End-to-end VPN test (VIP login, tunnel traffic, DNS, disconnect cleanup)
+        if: ${{ env.JINNIU_USER != '' }}
+        shell: pwsh
+        env:
+          JINNIU_CONFIG_DIR: ${{ runner.temp }}\jinniu-e2e
+        run: |
+          $exe = Join-Path $PWD "dist/windows/jinniu-vpn.exe"
+          $out = Join-Path $PWD "dist/windows/e2e.json"
+          $p = Start-Process -FilePath $exe -ArgumentList @("--e2e", "--output", $out) -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(360000)) { try { $p.Kill() } catch {}; throw "e2e timed out" }
+          if (Test-Path $out) { Get-Content $out }
+          if ($p.ExitCode -ne 0) { throw "e2e failed: exit $($p.ExitCode)" }
+        # If the test failed mid-way, make sure the runner is not left routed through the tunnel.
+      - name: Emergency cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process openvpn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          netsh advfirewall firewall delete rule name="JinniuVPN-Block-IPv6" 2>$null | Out-Null
+          exit 0
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          $src = Join-Path $PWD "dist/windows/jinniu-vpn.exe"
+          $name = "jinniu-vpn_$($env:APP_VERSION)_windows_x64.exe"
+          $dst = Join-Path $PWD "dist/windows/$name"
+          Copy-Item $src $dst -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower()
+          "$hash  $name" | Set-Content -Encoding ascii "$dst.sha256"
+          Get-Item $dst | Select-Object Name, Length
+          Get-Content "$dst.sha256"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jinniu-vpn-windows-x64
+          path: |
+            dist/windows/jinniu-vpn_*_windows_x64.exe
+            dist/windows/jinniu-vpn_*_windows_x64.exe.sha256
+            dist/windows/smoke.json
+            dist/windows/e2e.json
+            dist/windows/selftest-login.png
+            dist/windows/version.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload assets to GitHub Release
+        if: ${{ (github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.upload_release) }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --title "金牛加速器 Linux ARM64 / Windows x64 v$env:APP_VERSION" --notes "Linux ARM64 (.deb) and Windows x64 (.exe) desktop port of 金牛加速器 v$env:APP_VERSION."
+          }
+          $exe = "dist/windows/jinniu-vpn_$($env:APP_VERSION)_windows_x64.exe"
+          gh release upload $env:TAG "$exe" "$exe.sha256" --repo $env:GITHUB_REPOSITORY --clobber

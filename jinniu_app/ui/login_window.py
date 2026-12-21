@@ -30,6 +30,8 @@ from ..constants import (
     ACCENT_LIGHT,
     APP_NAME,
     APP_NAME_EN,
+    APP_PLATFORM,
+    APP_PLATFORM_SHORT,
     APP_VERSION,
     BG,
     ICONS_DIR,
@@ -90,7 +92,7 @@ class BrandPanel(QWidget):
         headline.setStyleSheet(f"color: {TEXT}; line-height: 140%;")
         lay.addWidget(headline)
         lay.addSpacing(14)
-        sub = label("金牛加速器 Linux 桌面版，为你的每一次连接保驾护航。", "", 14, 400, TEXT_MUTED, wrap=True)
+        sub = label(f"金牛加速器 {APP_PLATFORM} 桌面版，为你的每一次连接保驾护航。", "", 14, 400, TEXT_MUTED, wrap=True)
         sub.setMaximumWidth(330)
         lay.addWidget(sub)
         lay.addSpacing(38)
@@ -111,7 +113,7 @@ class BrandPanel(QWidget):
             lay.addSpacing(12)
 
         lay.addStretch(1)
-        foot = label(f"Linux arm64 · 桌面客户端  v{APP_VERSION}", "", 12, 400, "#6E7A8C")
+        foot = label(f"{APP_PLATFORM_SHORT} · 桌面客户端  v{APP_VERSION}", "", 12, 400, "#6E7A8C")
         lay.addWidget(foot)
 
     def paintEvent(self, event) -> None:  # noqa: N802

@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from typing import Any
 
-from .constants import HELPER_PATH, OPENVPN_DNS
+from .constants import HELPER_PATH, IS_WINDOWS, OPENVPN_DNS
 
 
 class VpnError(Exception):
@@ -113,7 +113,20 @@ class VpnController:
             "log_tail": str(res.get("log_tail") or ""),
         }
 
-    def start(self, config: str, username: str, password: str, dns: list[str] | None = None) -> dict[str, Any]:
+    def start(
+        self,
+        config: str,
+        username: str,
+        password: str,
+        dns: list[str] | None = None,
+        progress: Any = None,
+        cancelled: Any = None,
+    ) -> dict[str, Any]:
+        """Start the tunnel through the root helper.
+
+        ``progress`` and ``cancelled`` are accepted for interface parity with
+        the Windows controller; the helper is a single blocking call.
+        """
         res = self._call(
             "start",
             {
@@ -132,3 +145,8 @@ class VpnController:
 
     def stop(self) -> dict[str, Any]:
         return self._call("stop", timeout=20.0)
+
+
+if IS_WINDOWS:
+    # Windows uses an in-process controller (OpenVPN + TAP-Windows6 driver).
+    from .winvpn import WindowsVpnController as VpnController  # noqa: E402,F811

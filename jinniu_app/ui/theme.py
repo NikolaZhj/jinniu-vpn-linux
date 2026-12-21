@@ -19,6 +19,7 @@ from ..constants import (
     CARD_SOFT,
     DANGER,
     FONT_FAMILY,
+    FONT_FAMILIES,
     GOLD,
     GOLD_DARK,
     GOLD_LIGHT,
@@ -41,7 +42,7 @@ def qcolor(value: str, alpha: int | None = None) -> QColor:
 
 def font(size: int = 14, weight: int = 400, family: str | None = None) -> QFont:
     f = QFont()
-    f.setFamilies(["Noto Sans CJK SC", "Noto Sans", "DejaVu Sans"])
+    f.setFamilies([family] if family else FONT_FAMILIES)
     f.setPixelSize(size)
     f.setWeight(QFont.Weight(weight) if weight in (100, 200, 300, 400, 500, 600, 700, 800, 900) else QFont.Weight.Normal)
     return f

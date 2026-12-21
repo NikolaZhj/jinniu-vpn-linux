@@ -3,21 +3,38 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 APP_NAME = "金牛加速器"
 APP_NAME_EN = "Jinniu VPN"
 APP_VERSION = "1.0.1"
-APP_CHANNEL = "linux-arm64"
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+IS_WINDOWS = sys.platform.startswith("win")
+APP_PLATFORM = "Windows x64" if IS_WINDOWS else "Linux ARM64"
+APP_PLATFORM_SHORT = "Windows x64" if IS_WINDOWS else "Linux arm64"
+APP_CHANNEL = "windows-x64" if IS_WINDOWS else "linux-arm64"
+
+# When frozen by PyInstaller, bundled data lives under sys._MEIPASS.
+if getattr(sys, "frozen", False):
+    ROOT_DIR = Path(getattr(sys, "_MEIPASS", str(Path(sys.executable).resolve().parent)))
+else:
+    ROOT_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT_DIR / "assets"
 IMAGES_DIR = ASSETS_DIR / "images"
 FLAGS_DIR = ASSETS_DIR / "flags"
 ICONS_DIR = ASSETS_DIR / "icons"
 RESOURCES_DIR = ROOT_DIR / "resources"
 
-CONFIG_DIR = Path(os.environ.get("JINNIU_CONFIG_DIR", str(Path.home() / ".config" / "jinniu-vpn")))
+
+def _default_config_dir() -> Path:
+    if IS_WINDOWS:
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "jinniu-vpn"
+    return Path.home() / ".config" / "jinniu-vpn"
+
+
+CONFIG_DIR = Path(os.environ.get("JINNIU_CONFIG_DIR", str(_default_config_dir())))
 STATE_FILE = CONFIG_DIR / "state.json"
 CACHE_DIR = CONFIG_DIR / "cache"
 LOG_DIR = CONFIG_DIR / "logs"
@@ -32,6 +49,7 @@ RESPONSE_KEY = b"d1vv7bh0mac44vwer1ey827w5du7krdk"
 
 HELPER_PATH = Path("/usr/local/lib/jinniu/jinniu-helper")
 OPENVPN_DNS = ["8.8.8.8", "4.4.4.4"]
+OPENVPN_MSI_NAME = "OpenVPN-2.6.22-I001-amd64.msi"
 
 # ---------------------------------------------------------------------------
 # Palette (matched to the Android app's theme)
@@ -59,8 +77,12 @@ GOLD = "#F5C451"
 GOLD_LIGHT = "#FFE7A3"
 GOLD_DARK = "#B8862B"
 
-FONT_FAMILY = '"Noto Sans CJK SC", "Noto Sans", "DejaVu Sans", sans-serif'
-FONT_DISPLAY = '"Noto Sans CJK SC", "Noto Sans", "DejaVu Sans", sans-serif'
+if IS_WINDOWS:
+    FONT_FAMILIES = ["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC", "DejaVu Sans"]
+else:
+    FONT_FAMILIES = ["Noto Sans CJK SC", "Noto Sans", "DejaVu Sans"]
+FONT_FAMILY = ", ".join(f'"{name}"' for name in FONT_FAMILIES) + ", sans-serif"
+FONT_DISPLAY = FONT_FAMILY
 
 # ---------------------------------------------------------------------------
 # Countries / regions (code -> (Chinese name, English name))
@@ -192,7 +214,8 @@ def flag_path(code: str) -> str:
 def ensure_dirs() -> None:
     for d in (CONFIG_DIR, CACHE_DIR, LOG_DIR):
         d.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(CONFIG_DIR, 0o700)
-    except OSError:
-        pass
+    if not IS_WINDOWS:
+        try:
+            os.chmod(CONFIG_DIR, 0o700)
+        except OSError:
+            pass

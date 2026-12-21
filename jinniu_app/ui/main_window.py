@@ -23,12 +23,14 @@ from PyQt6.QtWidgets import (
 from ..api import AuthError, NetworkError
 from ..constants import (
     APP_NAME,
+    APP_PLATFORM,
     APP_VERSION,
     BORDER_SOFT,
     DANGER,
     GOLD,
     GOLD_LIGHT,
     ICONS_DIR,
+    IS_WINDOWS,
     RESOURCES_DIR,
     ROOT_DIR,
     SIDEBAR,
@@ -199,7 +201,7 @@ class MainWindow(QMainWindow):
         bcol.setSpacing(1)
         btitle = QLabel(APP_NAME)
         btitle.setStyleSheet(f"color: {TEXT}; font-size: 17px; font-weight: 800;")
-        bsub = QLabel("JINNIU VPN · Linux ARM64")
+        bsub = QLabel(f"JINNIU VPN · {APP_PLATFORM}")
         bsub.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px; font-weight: 600;")
         bcol.addWidget(btitle)
         bcol.addWidget(bsub)
@@ -259,7 +261,7 @@ class MainWindow(QMainWindow):
         self.user_card.clicked.connect(lambda: self._go_page(3))
         sl.addWidget(self.user_card)
         sl.addSpacing(4)
-        ver = QLabel(f"v{APP_VERSION} · Linux ARM64 移植版")
+        ver = QLabel(f"v{APP_VERSION} · {APP_PLATFORM} 移植版")
         ver.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         ver.setStyleSheet(f"color: {TEXT_DIM}; font-size: 9px; font-weight: 500;")
         sl.addWidget(ver)
@@ -755,7 +757,8 @@ class MainWindow(QMainWindow):
 
         def job(progress) -> dict:
             if not self.controller.vpn.available(refresh=True):
-                raise VpnError(self.controller.vpn.unavailable_reason or "连接助手不可用，请运行 install.sh 安装")
+                fallback = "未找到 OpenVPN 组件，请重新安装金牛加速器" if IS_WINDOWS else "连接助手不可用，请运行 install.sh 安装"
+                raise VpnError(self.controller.vpn.unavailable_reason or fallback)
             return self.controller.connect(node, progress, cancelled=self._connect_cancel)
 
         def on_progress(text: str) -> None:
@@ -851,6 +854,20 @@ class MainWindow(QMainWindow):
             return
         if isinstance(exc, VpnError):
             msg = exc.message or "VPN 连接失败"
+            if IS_WINDOWS:
+                if "管理员" in msg or "权限" in msg:
+                    MessageDialog.error(
+                        self,
+                        "需要管理员权限",
+                        f"{msg}\n\n请关闭本程序，右键点击「金牛加速器」图标，选择「以管理员身份运行」后重试。",
+                    )
+                else:
+                    detail = msg
+                    tail = (exc.log_tail or "").strip()
+                    if tail:
+                        detail += "\n\n诊断日志（末尾）：\n" + tail[-600:]
+                    MessageDialog.error(self, "连接失败", detail)
+                return
             if "install.sh" in msg or "助手" in msg or "sudo" in msg:
                 MessageDialog.error(
                     self,
@@ -1082,7 +1099,7 @@ class MainWindow(QMainWindow):
         MessageDialog.info(
             self,
             "连接模式",
-            "Linux 版默认使用「全局模式」：连接后设备的全部网络流量都会经过加密隧道转发。\n\n"
+            "本客户端默认使用「全局模式」：连接后设备的全部网络流量都会经过加密隧道转发。\n\n"
             "原 Android 版的「指定应用」分流依赖系统 VPNService，本移植版暂未实现；如需访问特定地区的服务，请选择对应地区的线路。",
         )
 

@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 from ...constants import (
     ACCENT_LIGHT,
     APP_NAME,
+    APP_PLATFORM,
     APP_VERSION,
     DANGER,
     GOLD_LIGHT,
@@ -205,7 +206,7 @@ class ProfilePage(QWidget):
         self.logout_btn.clicked.connect(self._logout)
         logout_row.addWidget(self.logout_btn, 1)
         root.addLayout(logout_row)
-        ver = label(f"{APP_NAME} · Linux ARM64 移植版 v{APP_VERSION} · 账号数据仅保存在本机", "", 11, 400, TEXT_DIM)
+        ver = label(f"{APP_NAME} · {APP_PLATFORM} 移植版 v{APP_VERSION} · 账号数据仅保存在本机", "", 11, 400, TEXT_DIM)
         ver.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         root.addWidget(ver)
         root.addStretch(1)
