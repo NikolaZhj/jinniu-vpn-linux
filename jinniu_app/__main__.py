@@ -426,7 +426,53 @@ def _run_e2e(output: str | None, keep_temp: bool) -> int:
 
         progress: list[str] = []
         connect_started = time.time()
-        info = controller.connect(node, progress=progress.append)
+        try:
+            info = controller.connect(node, progress=progress.append)
+        except Exception as exc:  # noqa: BLE001 - captured in the JSON report
+            diag: dict = {
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "log_tail": str(getattr(exc, "log_tail", "") or ""),
+                "progress": progress[-12:],
+            }
+            try:
+                st = controller.vpn.status()
+                diag["vpn_status"] = {
+                    k: st.get(k) for k in ("running", "connected", "pid", "tun_ip", "remote", "log_tail")
+                }
+            except Exception as st_exc:  # noqa: BLE001
+                diag["vpn_status_error"] = str(st_exc)
+            run_dir = C.CONFIG_DIR / "run"
+            try:
+                diag["run_files"] = sorted(p.name for p in run_dir.glob("*")) if run_dir.is_dir() else []
+                logs: dict = {}
+                for name in ("openvpn.log", "openvpn-msi.log"):
+                    p = run_dir / name
+                    if p.is_file():
+                        logs[name] = p.read_text(encoding="utf-8", errors="replace")[-5000:]
+                diag["run_logs"] = logs
+            except Exception as fs_exc:  # noqa: BLE001
+                diag["run_logs_error"] = str(fs_exc)
+            if C.IS_WINDOWS:
+                try:
+                    from .winvpn import _find_openvpn, _openvpn_version, _run_hidden, _tapctl_list, _tapctl_path
+
+                    exe = _find_openvpn()
+                    diag["openvpn_exe"] = str(exe) if exe else ""
+                    diag["openvpn_version"] = _openvpn_version(exe) if exe else None
+                    if exe:
+                        tapctl = _tapctl_path(exe)
+                        adapters, raw, rc = _tapctl_list(tapctl)
+                        diag["tapctl"] = {"rc": rc, "adapters": adapters, "raw": raw[-1200:]}
+                        try:
+                            show = _run_hidden([str(exe), "--show-adapters"], timeout=15.0)
+                            diag["show_adapters"] = ((show.stdout or "") + "\n" + (show.stderr or "")).strip()[-2000:]
+                        except Exception as sa_exc:  # noqa: BLE001
+                            diag["show_adapters_error"] = str(sa_exc)
+                except Exception as env_exc:  # noqa: BLE001
+                    diag["env_error"] = str(env_exc)
+            report["steps"]["connect"] = {"ok": False, "requested_uid": node.get("uid"), **diag}
+            raise
         connect_seconds = round(time.time() - connect_started, 2)
         server = info.get("server") or node
         report["steps"]["connect"] = {

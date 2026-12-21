@@ -241,19 +241,23 @@ jinniu-linux/
 
 - **已实现**：登录 / 注册 / 找回密码、VIP 状态、线路列表与节点选择、OpenVPN 连接与断开、故障线路探测回退与看门狗、DNS 与 IPv6 防泄漏、会员套餐支付（支付宝 / 微信 / USDT）、购买记录、个人中心（安全邮箱、修改密码、客服、关于、协议、清除缓存、退出）、系统托盘（状态角标、菜单控制、关闭窗口最小化到托盘）。
 - **未实现**：广告与免费时长激励逻辑、Google Play 内购、推送通知、应用内版本更新、多语言切换（固定中文）、指定应用分流 / 分应用代理（仅全局模式）、开机自启。
-- 原版 Android 的 `libgojni.so`（Go shadowsocks/DoH 相关）与 `libopenvpn.so` 未移植；Linux 端直接使用系统 OpenVPN 2.7 与官方下发的 ovpn 配置。
+- 原版 Android 的 `libgojni.so`（Go shadowsocks/DoH 相关）与 `libopenvpn.so` 未移植；Linux 端直接使用系统 OpenVPN 2.7 与官方下发的 ovpn 配置；Windows 端使用内置 OpenVPN 2.6.22（TAP-Windows6）。
+- 平台实现差异：Linux 通过 root helper 管理 OpenVPN 与 DNS/IPv6 路由；Windows 由提权后的应用进程直接管理 `openvpn.exe`、TAP 网卡与防火墙规则，不安装后台服务。
 - 托盘依赖桌面环境提供 StatusNotifierItem 宿主（KDE Plasma、GNOME 扩展等）；无托盘时关闭窗口直接退出并断开 VPN。
 - 支付走原服务端网页/二维码通道：支付宝、微信生成支付链接/二维码，USDT 提供 TRC20 地址与二维码；微信通道当前服务端返回 488（通道不可用）；支付与到账由原服务提供方处理，客户端只轮询订单状态。
 - 注册 / 找回密码 / 安全邮箱依赖原服务邮件系统；新注册账号可能处于未激活状态，VIP 权益以官方 `is_member` 返回为准。
 - 界面为桌面端重新设计（PyQt6），布局与交互参考 Android 版，并非逐像素复刻。
 - 服务端协议、线路状态、价格、支付通道可能随时调整；若官方变更加密协议或接口，需要相应更新客户端。
-- 仅在 Linux ARM64 实机验证；代码为纯 Python，理论上其他架构安装依赖后亦可运行。
+- Linux ARM64 已实机验证；Windows x64 通过 GitHub Actions `windows-latest` 构建、自检与真实账号端到端连接验证。代码为纯 Python，其他架构需自行适配打包与系统依赖。
 
 ## 隐私与安全
 
-- 账号密码只用于登录请求，不落盘；`~/.config/jinniu-vpn/state.json`（0600）保存 token、用户公开资料、设备 ID、选中线路与接口缓存；「清除缓存」可清除本地配置/线路缓存，「退出登录」会清除会话 token。
-- OpenVPN 配置与临时凭据只写入 root-only 的 `/run/jinniu-vpn`（断开即删除）；OpenVPN 日志仅 root 可读。
-- 客户端不包含遥测/统计；除官方 API 与支付链接外不访问其他网络资源。
+- 账号密码只用于登录请求，不落盘；本地状态保存在 Linux `~/.config/jinniu-vpn/state.json`（0600）或 Windows `%APPDATA%\jinniu-vpn\state.json`，包含 token、用户公开资料、设备 ID、选中线路与接口缓存；「清除缓存」可清除本地配置/线路缓存，「退出登录」会清除会话 token。
+- OpenVPN 配置与临时凭据：Linux 只写入 root-only 的 `/run/jinniu-vpn`（断开即删除，日志仅 root 可读）；Windows 写入当前用户 `%APPDATA%\jinniu-vpn\run\`（断开即删除配置/凭据，仅保留日志供排查），文件通过 `os.chmod` 尽力收紧权限。
+- Windows 版以管理员权限运行（用于安装 TAP 驱动、管理路由与防火墙规则），仅修改名为 `JinniuVPN-Block-IPv6` 的防火墙规则与 OpenVPN 创建的 TAP 适配器路由；退出/断开时恢复。
+- Windows 版首次连接会安装内置的官方 OpenVPN 2.6.22 MSI（来自 `swupdate.openvpn.net`，CI 中校验 SHA-256；MSI 不提交到 git 仓库，仅打包进 exe）。
+- 客户端不包含遥测/统计；除官方 API、支付链接与首次连接时的 OpenVPN 官方安装包外不访问其他网络资源。
+- CI 的真实账号端到端测试通过 GitHub Actions Secrets（`JINNIU_USER` / `JINNIU_PASS`）注入，不写入仓库或构建产物；E2E 报告只输出 user_id，不输出用户名与密码。
 - **免责声明**：本移植版仅供学习研究及已订阅账号在 Linux 桌面端使用；请遵守当地法律法规及原服务条款；账号、网络与法律风险由使用者自行承担。本移植版与官方无关联。
 
 ## 测试记录（Linux ARM64 实机）
@@ -281,6 +285,15 @@ jinniu-linux/
 - **如何重置客户端状态？** 退出应用后删除 `~/.config/jinniu-vpn/state.json`（需重新登录），或在个人中心「清除缓存」清除线路/配置缓存。
 - **如何卸载？** 执行 `sudo ./uninstall.sh`（连接中会先断开并恢复 DNS），随后可删除项目目录与 `~/.config/jinniu-vpn/`。
 
+### Windows 常见问题
+
+- **Windows 提示「Windows 已保护你的电脑」（SmartScreen）？** 单文件 exe 未做代码签名。请确认从本仓库 Release 下载并核对 `.sha256`，然后点击「更多信息」→「仍要运行」。
+- **每次启动都弹 UAC？** 正常现象：Windows 版需要管理员权限来安装 TAP 驱动、创建虚拟网卡、修改路由与防火墙规则；请选择「是」。
+- **首次连接停在「正在检查 OpenVPN 组件 / 正在安装 OpenVPN 驱动组件」？** 首次连接会静默安装内置的 OpenVPN 2.6.22 与 TAP-Windows6 驱动（约 20–60 秒，慢时可达数分钟），仅需一次。失败时查看 `%APPDATA%\jinniu-vpn\run\openvpn-msi.log` 与 `openvpn.log`，或手动安装 OpenVPN 2.6+ 后重试。
+- **连上后 ChatGPT / Google 仍然连接重置？** Windows 版连接期间会添加 `JinniuVPN-Block-IPv6` 出站防火墙规则阻止 IPv6 直连并回退 IPv4。若异常退出导致残留，重新连接/断开或执行 `netsh advfirewall firewall delete rule name="JinniuVPN-Block-IPv6"` 即可；节点地区同样会影响 ChatGPT（香港节点可能 403，建议美国/日本节点）。
+- **Windows 日志和配置在哪？** `%APPDATA%\jinniu-vpn\`：`run\openvpn.log`（OpenVPN 日志）、`run\openvpn-msi.log`（首次安装日志）、`logs\app.log`、`state.json`。
+- **Windows 如何卸载？** 退出应用后删除 exe 与 `%APPDATA%\jinniu-vpn\`；如需移除 OpenVPN/TAP 驱动，在「设置 → 应用」中卸载 OpenVPN；若残留 TAP 网卡，可用 `C:\Program Files\OpenVPN\bin\tapctl.exe list` / `tapctl.exe delete "JinniuVPN"` 清理。
+
 ## 致谢
 
 - 原 Android 应用「金牛加速器」及服务提供方（账号、线路、支付服务）。
@@ -288,4 +301,4 @@ jinniu-linux/
 
 ---
 
-版本：1.0.1 · Linux ARM64 移植版 · 与官方无关联
+版本：1.0.1 · Linux ARM64 / Windows x64 移植版 · 与官方无关联
