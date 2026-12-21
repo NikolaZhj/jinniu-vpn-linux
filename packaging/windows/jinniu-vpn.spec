@@ -13,7 +13,7 @@ checksums it; it is not committed to git).
 
 from pathlib import Path
 
-ROOT = Path(SPECPATH).resolve().parents[2]
+ROOT = Path(SPECPATH).resolve().parents[1]
 MSI = ROOT / "packaging" / "windows" / "OpenVPN-2.6.22-I001-amd64.msi"
 ICON = ROOT / "resources" / "icon.ico"
 
